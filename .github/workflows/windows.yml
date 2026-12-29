@@ -9,7 +9,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 12
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Configure x64 with static runtime
@@ -18,6 +18,8 @@ jobs:
         run: cmake --build build --config Release --parallel
       - name: Test Windows input and UI Automation
         run: ctest --test-dir build -C Release --verbose
+      - name: Check panel write-back and cancellation
+        run: ./build/Release/panel_test.exe --isolated-desktop ./build/Release/Nailong.exe
       - name: Test extension
         run: node --test tests/extension.test.mjs
       - name: Package
@@ -30,7 +32,7 @@ jobs:
             $_.Hash.ToLowerInvariant() + '  ' + (Split-Path $_.Path -Leaf)
           } | Set-Content SHA256SUMS.txt -Encoding ascii
           Move-Item SHA256SUMS.txt dist/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: Nailong
           path: dist/
