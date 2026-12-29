@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "奶龙选词",
-  "description": "在当前网页启用后，照常用中文输入法选词，每次确认含汉字的候选词都会变成「奶龙」。",
-  "version": "1.0.0",
+  "description": "在本页输入或粘贴中文后，自动换成「奶龙」。也可以按 Ctrl+Alt+V 直接输入。",
+  "version": "1.1.0",
   "icons": {
     "16": "icons/16.png",
     "32": "icons/32.png",

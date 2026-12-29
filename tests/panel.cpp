@@ -24,7 +24,8 @@ bool waitFor(Check done) {
             DispatchMessageW(&msg);
         }
         if (done()) return true;
-        Sleep(10);
+        // Unlike Sleep, wake immediately for synchronous UIA provider calls.
+        MsgWaitForMultipleObjectsEx(0, nullptr, 10, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     } while (GetTickCount64() < deadline);
     return false;
 }
@@ -66,7 +67,17 @@ bool checkAutomatic(HWND main, HWND window) {
         return focused() && PostMessageW(main, WM_HOTKEY, id, MAKELPARAM(MOD_ALT | MOD_CONTROL, key));
     };
     const auto expect = [&](const wchar_t* text) {
-        return waitFor([&] { return focused() && hasText(field, text); });
+        if (waitFor([&] { return focused() && hasText(field, text); })) return true;
+        wchar_t actual[64]{};
+        GetWindowTextW(field, actual, ARRAYSIZE(actual));
+        std::printf("Test EDIT mismatch, focus=%d, caret=%ld, UTF-16:", focused(),
+                    static_cast<long>(SendMessageW(field, EM_GETSEL, 0, 0)));
+        for (auto c : actual) {
+            if (!c) break;
+            std::printf(" %04x", static_cast<unsigned>(c));
+        }
+        std::puts("");
+        return false;
     };
     std::puts("Default mode: paste in an external EDIT without IME events");
     if (!waitFor(focused)) return false;
@@ -134,6 +145,7 @@ bool check(HWND main, DWORD process, DWORD thread) {
     SetForegroundWindow(window);
     SetFocus(field);
     if (!checkAutomatic(main, window)) return false;
+    std::puts("External insertion passed. Checking floating window");
     for (UINT key : {UINT(VK_ESCAPE), UINT(VK_RETURN), 0u}) {
         SetWindowTextW(field, L"AB");
         SendMessageW(field, EM_SETSEL, 1, 1);
@@ -177,6 +189,7 @@ bool check(HWND main, DWORD process, DWORD thread) {
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     // This test intentionally replaces the clipboard. Never run on a personal
     // desktop or on a self-hosted runner, even with the command-line opt-in.
     const auto envIs = [](const wchar_t* key, const wchar_t* expected) {
@@ -195,7 +208,8 @@ int wmain(int argc, wchar_t** argv) {
     const bool found = main && GetWindowThreadProcessId(main, nullptr) == pi.dwThreadId;
     const bool ok = found && check(main, pi.dwProcessId, pi.dwThreadId);
     if (found) PostMessageW(main, WM_COMMAND, 104, 0);
-    const bool exited = WaitForSingleObject(pi.hProcess, 2500) == WAIT_OBJECT_0;
+    const bool exited = waitFor([&] { return WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0; });
+    if (!exited) std::puts("Application did not exit");
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return ok && exited ? 0 : 1;

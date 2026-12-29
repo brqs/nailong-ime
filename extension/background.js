@@ -14,7 +14,7 @@ chrome.action.onClicked.addListener(async ({ id: tabId }) => {
       target: { tabId },
       files: ["toggle.js"],
     });
-    if (frame.result) await indicate(tabId, "开", "奶龙选词 · 已开启，点击关闭");
+    if (frame.result) await indicate(tabId, "开", "奶龙选词 · 本页开启，Ctrl+Alt+V 直接输入，点击关闭");
     else await off(tabId);
   } catch {
     await indicate(tabId, "×", "奶龙选词 · 无法在此页使用，请打开普通网页").catch(() => {});

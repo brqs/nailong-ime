@@ -18,10 +18,16 @@ jobs:
         run: cmake --build build --config Release --parallel
       - name: Test Windows input and UI Automation
         run: ctest --test-dir build -C Release --verbose
-      - name: Check panel write-back and cancellation
+      - name: Check paste, post-input replacement, shortcuts and panel
         run: ./build/Release/panel_test.exe --isolated-desktop ./build/Release/Nailong.exe
       - name: Test extension
         run: node --test tests/extension.test.mjs
+      - name: Test installed extension in Chromium
+        shell: pwsh
+        run: |
+          npm install --no-save --no-package-lock --ignore-scripts playwright@1.63.0
+          npx playwright install chromium --no-shell
+          node tests/extension.chromium.mjs
       - name: Package
         shell: pwsh
         run: |
