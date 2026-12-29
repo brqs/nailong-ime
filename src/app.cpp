@@ -1,5 +1,6 @@
 #include "automatic.h"
 #include "input.h"
+#include "changes.h"
 
 #include <commctrl.h>
 #include <imm.h>
@@ -14,6 +15,8 @@ constexpr wchar_t kClass[] = L"Nailong.InputHelper.1";
 constexpr wchar_t kTitle[] = L"奶龙输入助手";
 constexpr UINT kTray = WM_APP + 1, kReady = WM_APP + 2, kCommit = WM_APP + 3;
 constexpr int kToggle = 101, kPanel = 102, kShow = 103, kExit = 104;
+constexpr int kInsert = 105, kCopy = 106;
+constexpr UINT_PTR kAfterInput = 1, kWaitKeys = 2;
 constexpr DWORD kFrame = WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
 
 HINSTANCE instance;
@@ -23,14 +26,17 @@ HICON icon;
 NOTIFYICONDATAW tray{};
 UINT taskbarCreated;
 int dpi = 96;
-bool testing, ready, enabled, toggleKey, panelKey, hasTray;
+bool testing, ready, enabled, toggleKey, panelKey, insertKey, hasTray;
+HWND composing;
+std::wstring sampleBefore;
 
 // A floating input session belongs to exactly one external control.
 struct Target {
     HWND window{};
     HWND focus{};
     DWORD process{};
-} target;
+} target, manual;
+ULONGLONG manualDeadline;
 unsigned session;
 
 int Px(int value) { return MulDiv(value, dpi, 96); }
@@ -65,6 +71,10 @@ void Tip(const wchar_t* message) {
 }
 
 void SetMode(bool on) {
+    KillTimer(mainWindow, kAfterInput);
+    wchar_t current[1025]{};
+    GetWindowTextW(sample, current, ARRAYSIZE(current));
+    sampleBefore = current;
     enabled = ready && on;
     SetAutomaticEnabled(enabled);
     SetWindowTextW(toggle, enabled ? L"暂停转换" : L"开启转换");
@@ -112,12 +122,57 @@ bool IsPasswordEdit(HWND control) {
         (GetWindowLongPtrW(control, GWL_STYLE) & ES_PASSWORD);
 }
 
+// Explicit action. The ordinary conversion path never changes the clipboard.
+bool CopyNailong() {
+    const size_t bytes = (kReplacement.size() + 1) * sizeof(wchar_t);
+    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!memory) return false;
+    void* data = GlobalLock(memory);
+    if (!data) { GlobalFree(memory); return false; }
+    CopyMemory(data, kReplacement.data(), bytes);
+    GlobalUnlock(memory);
+    bool copied = false;
+    if (OpenClipboard(mainWindow)) {
+        copied = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, memory);
+        CloseClipboard();
+    }
+    if (!copied) GlobalFree(memory);
+    return copied;
+}
+
+// Ctrl+Alt+V stays available when automatic conversion is paused. Wait for
+// the physical modifiers to be released and never follow focus to a new field.
+void ManualInsert(bool begin) {
+    if (begin) {
+        manual.window = GetForegroundWindow();
+        manual.focus = FocusedControl(manual.window);
+        GetWindowThreadProcessId(manual.window, &manual.process);
+        manualDeadline = GetTickCount64() + 1500;
+    }
+    KillTimer(mainWindow, kWaitKeys);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(manual.window, &pid);
+    if (manual.focus && manual.process == pid && GetTickCount64() < manualDeadline &&
+        FocusedControl(manual.window) == manual.focus && !IsPasswordEdit(manual.focus)) {
+        if (!ModifiersUp()) {
+            if (SetTimer(mainWindow, kWaitKeys, 25, nullptr)) return;
+        } else if (SendNailong(manual.window, manual.focus)) {
+            manual = {};
+            return;
+        }
+    }
+    manual = {};
+    Tip(L"已取消写入，请将光标放在普通输入框后重试。");
+}
+
 void ClosePanel(bool restore, bool send) {
     const Target dest = std::exchange(target, Target{});
     ++session;
     if (!dest.window) return;
     const bool wasActive = GetForegroundWindow() == panel;
     if (restore && wasActive && IsWindow(dest.window)) SetForegroundWindow(dest.window);
+    KillTimer(panel, kAfterInput);
+    if (composing == editor) composing = nullptr;
     ShowWindow(panel, SW_HIDE);
     SetWindowTextW(editor, L"");
     SendMessageW(editor, EM_EMPTYUNDOBUFFER, 0, 0);
@@ -202,14 +257,55 @@ bool TrySample(std::wstring_view text) {
     return true;
 }
 
+// EDIT can send EN_CHANGE without supplying a GCS_RESULTSTR, e.g. for
+// paste or a TSF commit. Let it finish updating its caret before we compare.
+void CheckEdit(HWND edit) {
+    if (edit == composing || GetFocus() != edit) return;
+    wchar_t value[1025]{};
+    GetWindowTextW(edit, value, ARRAYSIZE(value));
+    if (edit == editor) {
+        if (target.window && IsChineseCommit(value)) PostMessageW(panel, kCommit, session, 0);
+        return;
+    }
+    std::wstring_view current(value);
+    DWORD start = 0, end = 0;
+    SendMessageW(edit, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
+    if (enabled && start == end && end <= current.size()) {
+        const auto right = current.substr(end);
+        const std::wstring_view previous(sampleBefore);
+        if (right.size() <= previous.size()) {
+            const auto split = previous.size() - right.size();
+            auto added = NewCommit(previous.substr(0, split), previous.substr(split),
+                                   current.substr(0, end), right);
+            if (!added.empty() && TrySample(added)) GetWindowTextW(edit, value, ARRAYSIZE(value));
+        }
+    }
+    sampleBefore = value;
+}
+
 LRESULT CALLBACK EditProc(HWND edit, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (msg == WM_IME_STARTCOMPOSITION) composing = edit;
+    if (msg == WM_IME_ENDCOMPOSITION || msg == WM_KILLFOCUS) {
+        if (composing == edit) composing = nullptr;
+        if (msg == WM_IME_ENDCOMPOSITION) SetTimer(GetParent(edit), kAfterInput, 140, nullptr);
+        else KillTimer(GetParent(edit), kAfterInput);
+    }
+    if (edit == sample && msg == WM_SETFOCUS) {
+        wchar_t text[1025]{};
+        GetWindowTextW(sample, text, ARRAYSIZE(text));
+        sampleBefore = text;
+    }
     if (msg == WM_IME_COMPOSITION && (lp & GCS_RESULTSTR)) {
         const auto text = Result(edit);
         const unsigned token = session;
         LRESULT result = DefSubclassProc(edit, msg, wp, lp);
         if (IsChineseCommit(text) && GetFocus() == edit) {
             if (edit == editor) PostMessageW(panel, kCommit, token, 0);
-            else if (enabled && text != kReplacement) TrySample(text);
+            else if (enabled && text != kReplacement && TrySample(text)) {
+                wchar_t value[1025]{};
+                GetWindowTextW(sample, value, ARRAYSIZE(value));
+                sampleBefore = value;
+            }
         }
         return result;
     }
@@ -227,6 +323,17 @@ LRESULT CALLBACK EditProc(HWND edit, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, D
 }
 
 LRESULT CALLBACK WindowProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_COMMAND && HIWORD(wp) == EN_CHANGE) {
+        HWND control = reinterpret_cast<HWND>(lp);
+        if ((control == sample && enabled) || (control == editor && target.window))
+            SetTimer(window, kAfterInput, 140, nullptr);
+        return 0;
+    }
+    if (msg == WM_TIMER && wp == kAfterInput) {
+        KillTimer(window, wp);
+        CheckEdit(window == panel ? editor : sample);
+        return 0;
+    }
     if (window == panel) {
         switch (msg) {
         case WM_CLOSE: ClosePanel(true, false); return 0;
@@ -245,6 +352,9 @@ LRESULT CALLBACK WindowProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
             if (hasTray) ShowWindow(window, SW_HIDE);
             else PostQuitMessage(0);
             return 0;
+        case WM_TIMER:
+            if (wp == kWaitKeys && manual.focus) ManualInsert(false);
+            return 0;
         case WM_COMMAND:
         case WM_HOTKEY:
             switch (LOWORD(wp)) {
@@ -257,6 +367,13 @@ LRESULT CALLBACK WindowProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 break;
             case kPanel: OpenPanel(); break;
+            case kInsert:
+                if (msg == WM_HOTKEY) ManualInsert(true);
+                break;
+            case kCopy:
+                if (msg == WM_COMMAND && reinterpret_cast<HWND>(lp) == GetDlgItem(mainWindow, kCopy))
+                    SetWindowTextW(GetDlgItem(mainWindow, kCopy), CopyNailong() ? L"已复制奶龙" : L"重试复制");
+                break;
             }
             return 0;
         case kTray:
@@ -320,7 +437,7 @@ bool BuildWindows() {
     wc.hIcon = icon;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     if (!RegisterClassW(&wc)) return false;
-    mainWindow = Frame(kTitle, 456, 296, 0);
+    mainWindow = Frame(kTitle, 456, 344, 0);
     panel = Frame(L"奶龙选词  ·  Esc 取消", 328, 92, WS_EX_TOOLWINDOW | WS_EX_TOPMOST);
     if (!mainWindow || !panel || !icon) return false;
 
@@ -328,15 +445,16 @@ bool BuildWindows() {
                    22, 17, 304, 40, 0, titleFont);
     toggle = Child(mainWindow, L"BUTTON", L"开启转换", WS_TABSTOP | WS_DISABLED,
                    326, 18, 108, 38, kToggle);
-    Child(mainWindow, L"STATIC", L"照常选词，每次确认含汉字的候选词，就输出「奶龙」。",
+    Child(mainWindow, L"STATIC", L"按空格选词，或粘贴一段中文，稍等就会变成「奶龙」。",
           0, 22, 68, 420, 25);
-    sample = Input(mainWindow, 22, 100, 412, L"试一试，用拼音打出「早上好」", 1024);
-    shortcuts = Child(mainWindow, L"STATIC", L"", 0, 22, 150, 420, 46);
-    Child(mainWindow, L"STATIC", L"部分应用不支持直接替换，可在原输入框呼出浮窗。", 0,
-          22, 202, 420, 28);
-    Child(mainWindow, L"STATIC", L"关闭窗口后在系统托盘运行", SS_CENTERIMAGE,
-          22, 242, 232, 33);
-    Child(mainWindow, L"BUTTON", L"退出", WS_TABSTOP, 352, 242, 82, 33, kExit);
+    sample = Input(mainWindow, 22, 100, 412, L"试试输入 nihao 后按空格，或粘贴「你好」", 1024);
+    shortcuts = Child(mainWindow, L"STATIC", L"", 0, 22, 148, 420, 72);
+    Child(mainWindow, L"STATIC", L"没有变化？选中原文按 Ctrl + Alt + V。", 0,
+          22, 222, 420, 25);
+    Child(mainWindow, L"STATIC", L"v1.1.0  ·  关窗后保留在托盘", SS_CENTERIMAGE,
+          22, 281, 210, 36);
+    Child(mainWindow, L"BUTTON", L"复制奶龙", WS_TABSTOP, 235, 281, 106, 36, kCopy);
+    Child(mainWindow, L"BUTTON", L"退出", WS_TABSTOP, 352, 281, 82, 36, kExit);
 
     editor = Input(panel, 14, 14, 300, L"用原输入法选词", static_cast<int>(kMaxCommitUnits));
     Child(panel, L"STATIC", L"选词后自动写入，未响应时按回车。", 0, 14, 56, 305, 28);
@@ -345,12 +463,15 @@ bool BuildWindows() {
 
 void RegisterKeys() {
     constexpr UINT mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+    insertKey = RegisterHotKey(mainWindow, kInsert, mods, 'V') != FALSE;
     toggleKey = RegisterHotKey(mainWindow, kToggle, mods, 'N') != FALSE;
     panelKey = RegisterHotKey(mainWindow, kPanel, mods, 'J') != FALSE;
     std::wstring hint = toggleKey ? L"Ctrl + Alt + N     开启或暂停自动转换" :
                                   L"Ctrl + Alt + N 已被占用，请用上方按钮切换";
     hint += panelKey ? L"\r\nCtrl + Alt + J      打开一次选词浮窗" :
                        L"\r\nCtrl + Alt + J 已被占用，请释放按键后重启工具";
+    hint += insertKey ? L"\r\nCtrl + Alt + V     替换选中文字，或在光标处插入" :
+                        L"\r\nCtrl + Alt + V 已被占用，可点「复制奶龙」后粘贴";
     SetWindowTextW(shortcuts, hint.c_str());
 }
 } // namespace
@@ -391,6 +512,7 @@ int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR args, int) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    if (insertKey) UnregisterHotKey(mainWindow, kInsert);
     if (toggleKey) UnregisterHotKey(mainWindow, kToggle);
     if (panelKey) UnregisterHotKey(mainWindow, kPanel);
     if (hasTray) Shell_NotifyIconW(NIM_DELETE, &tray);

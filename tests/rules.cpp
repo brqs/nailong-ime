@@ -1,4 +1,4 @@
-#include "rules.h"
+#include "changes.h"
 #include <iostream>
 #include <string>
 
@@ -23,5 +23,22 @@ int main() {
     check(!IsChineseCommit(std::wstring_view(L"你\0好", 3)), "embedded null");
     check(IsChineseCommit(std::wstring(256, L'好')), "maximum length");
     check(!IsChineseCommit(std::wstring(257, L'好')), "too long");
+    check(NewCommit(L"A", L"B", L"A你好", L"B") == L"你好", "mid-line paste");
+    check(NewCommit(L"Ani'hao", L"B", L"A你好", L"B") == L"你好", "pinyin replaced");
+    check(NewCommit(L"A", L"你好B", L"A你好", L"B").empty(), "arrow keys");
+    check(NewCommit(L"之前", L"", L"新的内容", L"").empty(), "unrelated rewrite");
+    check(NewCommit(L"你好", L"", L"你好你好", L"") == L"你好", "repeated text");
+    check(NewCommit(L"前", L"", L"前奶龙", L"").empty(), "no recursion");
+    check(NewCommit(L"", L"", L"nihao ", L"").empty(), "literal space");
+    check(NewCommit(L"wo", L"", L"", L"").empty(), "escape");
+    Changes diff;
+    check(diff.Update({L"原文", L"B"}, true).empty(), "baseline only");
+    check(diff.Update({L"原文你好", L"B"}, false).empty(), "first observation");
+    check(diff.Update({L"原文你好", L"B"}, false).empty(), "ctrl held");
+    check(diff.Update({L"原文你好", L"B"}, true) == L"你好", "stable after Ctrl+V");
+    check(diff.Update({L"原文你好", L"B"}, true).empty(), "one-shot");
+    diff.Update({L"原文你好新", L"B"}, true);
+    diff.Update({L"原文你好", L"新B"}, true);
+    check(diff.Update({L"原文你好", L"新B"}, true).empty(), "cancel when caret moves");
     return failed ? 1 : 0;
 }

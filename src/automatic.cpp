@@ -1,5 +1,6 @@
 #include "automatic.h"
 #include "input.h"
+#include "changes.h"
 
 #include <ole2.h>
 #include <UIAutomation.h>
@@ -18,6 +19,26 @@ HANDLE stopEvent = nullptr;
 // Odd generations are enabled. Toggling off and back on invalidates old callbacks.
 std::atomic<unsigned> generation{0};
 SRWLOCK sendLock = SRWLOCK_INIT;
+std::atomic_flag replacing = ATOMIC_FLAG_INIT;
+std::atomic<unsigned> sentCount{0};
+
+bool Eligible(IUIAutomationElement* sender) {
+    int pid = 0;
+    BOOL password = TRUE, enabled = FALSE;
+    return sender && SUCCEEDED(sender->get_CurrentProcessId(&pid)) && pid &&
+           static_cast<DWORD>(pid) != GetCurrentProcessId() &&
+           SUCCEEDED(sender->get_CurrentIsPassword(&password)) && !password &&
+           SUCCEEDED(sender->get_CurrentIsEnabled(&enabled)) && enabled;
+}
+
+bool Composing(IUIAutomationElement* sender) {
+    ComPtr<IUIAutomationTextEditPattern> edit;
+    ComPtr<IUIAutomationTextRange> active;
+    if (FAILED(sender->GetCurrentPatternAs(UIA_TextEditPatternId, IID_PPV_ARGS(&edit))) ||
+        !edit) return false;
+    HRESULT hr = edit->GetActiveComposition(&active);
+    return active || (FAILED(hr) && hr != E_NOTIMPL && hr != UIA_E_NOTSUPPORTED);
+}
 
 bool IsFocused(IUIAutomation* uia, IUIAutomationElement* sender) {
     ComPtr<IUIAutomationElement> focused;
@@ -61,17 +82,12 @@ bool Replace(IUIAutomation* uia, IUIAutomationElement* sender,
         return false;
     }
 
+    // The UIA event and the after-input fallback can observe the same change.
+    if (replacing.test_and_set()) return false;
+    struct Release { ~Release() { replacing.clear(); } } release;
     const HWND window = GetForegroundWindow();
     const HWND focus = FocusedControl(window);
-    int pid = 0;
-    BOOL password = TRUE, enabled = FALSE;
-    if (!window || !focus || FAILED(sender->get_CurrentProcessId(&pid)) ||
-        !pid || static_cast<DWORD>(pid) == GetCurrentProcessId() ||
-        FAILED(sender->get_CurrentIsPassword(&password)) || password ||
-        FAILED(sender->get_CurrentIsEnabled(&enabled)) || !enabled ||
-        !IsFocused(uia, sender)) {
-        return false;
-    }
+    if (!focus || !Eligible(sender) || !IsFocused(uia, sender)) return false;
 
     ComPtr<IUIAutomationTextPattern> text;
     if (FAILED(sender->GetCurrentPatternAs(UIA_TextPatternId, IID_PPV_ARGS(&text))) || !text) {
@@ -98,13 +114,7 @@ bool Replace(IUIAutomation* uia, IUIAutomationElement* sender,
         return false;
     }
 
-    // A slow provider might be reporting the previous commit after typing resumed.
-    ComPtr<IUIAutomationTextEditPattern> edit;
-    ComPtr<IUIAutomationTextRange> active;
-    if (SUCCEEDED(sender->GetCurrentPatternAs(UIA_TextEditPatternId, IID_PPV_ARGS(&edit))) &&
-        edit && (FAILED(edit->GetActiveComposition(&active)) || active)) {
-        return false;
-    }
+    if (Composing(sender)) return false;
     VARIANT readOnly{};
     const HRESULT hr = suffix->GetAttributeValue(UIA_IsReadOnlyAttributeId, &readOnly);
     const bool blocked = FAILED(hr) || (readOnly.vt == VT_BOOL && readOnly.boolVal);
@@ -126,6 +136,7 @@ bool Replace(IUIAutomation* uia, IUIAutomationElement* sender,
     if (!sent && IsFocused(uia, sender) && IsSelected(text.Get(), suffix.Get())) {
         caret->Select();
     }
+    if (sent) ++sentCount;
     return sent;
 }
 
@@ -145,8 +156,7 @@ public:
         LONG first = 0, last = 0;
         if (FAILED(SafeArrayGetVartype(strings, &vt)) || vt != VT_BSTR ||
             FAILED(SafeArrayGetLBound(strings, 1, &first)) ||
-            FAILED(SafeArrayGetUBound(strings, 1, &last)) || first != last ||
-            busy_.test_and_set()) {
+            FAILED(SafeArrayGetUBound(strings, 1, &last)) || first != last) {
             return S_OK;
         }
         BSTR commit = nullptr;
@@ -154,13 +164,11 @@ public:
             Replace(uia_.Get(), sender, {commit, SysStringLen(commit)}, token);
         }
         SysFreeString(commit);
-        busy_.clear();
         return S_OK;
     }
 
 private:
     ComPtr<IUIAutomation> uia_;
-    std::atomic_flag busy_ = ATOMIC_FLAG_INIT;
 };
 
 ComPtr<IUIAutomation3> CreateAutomation() {
@@ -172,19 +180,98 @@ ComPtr<IUIAutomation3> CreateAutomation() {
     return uia;
 }
 
+// A short context on BOTH sides is required. Never accept a truncated range:
+// repeated text elsewhere in a document could otherwise mimic an insertion.
+bool ReadSide(IUIAutomationTextRange* anchor, bool left, std::wstring& result) {
+    constexpr int limit = 1024;
+    ComPtr<IUIAutomationTextRange> range;
+    int moved = 0;
+    if (FAILED(anchor->Clone(&range)) || !range ||
+        FAILED(range->MoveEndpointByUnit(left ? TextPatternRangeEndpoint_Start :
+            TextPatternRangeEndpoint_End, TextUnit_Character, left ? -limit-1 : limit+1, &moved)) ||
+        moved < -limit || moved > limit) return false;
+    BSTR value = nullptr;
+    const HRESULT hr = range->GetText(limit+1, &value);
+    const UINT length = SysStringLen(value);
+    const bool ok = SUCCEEDED(hr) && length <= limit && (length != 0 || moved == 0);
+    if (ok && length) result.assign(value, length);
+    SysFreeString(value);
+    return ok;
+}
+
+struct Watch {
+    HWND window{}, focus{};
+    ComPtr<IUIAutomationElement> element;
+    unsigned token{}, revision{};
+    Changes changes;
+
+    void Poll(IUIAutomation* uia) {
+        const unsigned current = generation.load();
+        if (!(current & 1u)) { *this = {}; return; }
+        const HWND foreground = GetForegroundWindow();
+        const HWND control = FocusedControl(foreground);
+        DWORD pid = 0;
+        GetWindowThreadProcessId(foreground, &pid);
+        ComPtr<IUIAutomationElement> sender;
+        CONTROLTYPEID type = 0;
+        if (!control || !pid || pid == GetCurrentProcessId() ||
+            FAILED(uia->GetFocusedElement(&sender)) || !Eligible(sender.Get()) ||
+            FAILED(sender->get_CurrentControlType(&type)) ||
+            (type != UIA_EditControlTypeId && type != UIA_DocumentControlTypeId)) {
+            *this = {};
+            return;
+        }
+        BOOL same = FALSE;
+        if (current != token || revision != sentCount.load() || window != foreground ||
+            focus != control || !element ||
+            FAILED(uia->CompareElements(element.Get(), sender.Get(), &same)) || !same) {
+            *this = {};
+            element = sender;
+            window = foreground;
+            focus = control;
+            token = current;
+            revision = sentCount.load();
+        }
+        // Freeze the last clean baseline while the IME shows its preedit.
+        if (Composing(sender.Get())) return;
+        ComPtr<IUIAutomationTextPattern> text;
+        if (FAILED(sender->GetCurrentPatternAs(UIA_TextPatternId, IID_PPV_ARGS(&text))) || !text) {
+            *this = {};
+            return;
+        }
+        auto caret = Selection(text.Get());
+        int width = 0;
+        AroundCaret now;
+        if (!caret || FAILED(caret->CompareEndpoints(TextPatternRangeEndpoint_Start, caret.Get(),
+                 TextPatternRangeEndpoint_End, &width)) || width != 0 ||
+            !ReadSide(caret.Get(), true, now.left) || !ReadSide(caret.Get(), false, now.right) ||
+            FocusedControl(foreground) != control || generation.load() != token ||
+            revision != sentCount.load()) {
+            *this = {};
+            return;
+        }
+        auto added = changes.Update(std::move(now), ModifiersUp());
+        if (!added.empty() && IsSelected(text.Get(), caret.Get()) && revision == sentCount.load())
+            Replace(uia, sender.Get(), added, token);
+    }
+};
+
 void Subscribe(HWND window, UINT message) {
     auto uia = CreateAutomation();
+    if (!uia) { PostMessageW(window, message, 0, 0); return; }
+    uia->put_ConnectionTimeout(800);
+    uia->put_TransactionTimeout(800);
     auto handler = Make<CommitHandler>(uia.Get());
     ComPtr<IUIAutomationElement> root;
-    const bool ready = uia && handler && SUCCEEDED(uia->GetRootElement(&root)) && root &&
+    const bool listening = handler && SUCCEEDED(uia->GetRootElement(&root)) && root &&
         SUCCEEDED(uia->AddTextEditTextChangedEventHandler(
             root.Get(), TreeScope_Subtree, TextEditChangeType_CompositionFinalized,
             nullptr, handler.Get()));
-    PostMessageW(window, message, ready ? 1 : 0, 0);
-    if (ready) {
-        WaitForSingleObject(stopEvent, INFINITE);
-        uia->RemoveTextEditTextChangedEventHandler(root.Get(), handler.Get());
-    }
+    // Polling remains usable even when the provider cannot subscribe to IME events.
+    PostMessageW(window, message, 1, 0);
+    Watch watch;
+    while (WaitForSingleObject(stopEvent, 90) == WAIT_TIMEOUT) watch.Poll(uia.Get());
+    if (listening) uia->RemoveTextEditTextChangedEventHandler(root.Get(), handler.Get());
 }
 } // namespace
 
