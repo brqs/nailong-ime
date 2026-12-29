@@ -1,0 +1,37 @@
+name: Windows
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-package:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Configure x64 with static runtime
+        run: cmake -S . -B build -A x64
+      - name: Compile
+        run: cmake --build build --config Release --parallel
+      - name: Test Windows input and UI Automation
+        run: ctest --test-dir build -C Release --verbose
+      - name: Test extension
+        run: node --test tests/extension.test.mjs
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item dist -ItemType Directory | Out-Null
+          Copy-Item build/Release/Nailong.exe dist/Nailong.exe
+          Compress-Archive -Path extension/* -DestinationPath dist/Nailong-browser.zip
+          Get-FileHash dist/* -Algorithm SHA256 | ForEach-Object {
+            $_.Hash.ToLowerInvariant() + '  ' + (Split-Path $_.Path -Leaf)
+          } | Set-Content SHA256SUMS.txt -Encoding ascii
+          Move-Item SHA256SUMS.txt dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Nailong
+          path: dist/
+          if-no-files-found: error
